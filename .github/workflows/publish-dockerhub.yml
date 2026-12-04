@@ -1,126 +1,63 @@
-# Builds the image from the Dockerfile for Intel/AMD and ARM computers,
-# and publishes it on Docker Hub.
-# Same workflow as DSCI 522 Milestone 2.
-# For teaching team only: it runs only in the UBC-MDS template repository,
-# so students' copies of this template never run it (they have no Docker Hub secrets).
+# Runs the script, renders the report and publishes it on GitHub Pages.
 
-name: Publish image to Docker Hub
+# The name you see in the Actions tab
+name: Publish report
 
 # When the workflow runs
 on:
-  # by hand: Actions tab > Publish image to Docker Hub > Run workflow
-  workflow_dispatch:
-  # on its own: when a push changes one of these files
+  # on every push to the main branch
   push:
-    # only branch pushes, not tags: a release creates a tag, and GitHub
-    # ignores the paths filter for tag pushes, so it would run every release
-    branches:
-      - '**'
-    paths:
-      - Dockerfile
-      - renv.lock
-      - .Rprofile
-      - renv/activate.R
-      - renv/settings.json
-      - .github/workflows/publish-dockerhub.yml
+    branches: [main]
+  # by hand: Actions tab > Publish report > Run workflow
+  workflow_dispatch:
 
-env:
-  # Your image: your Docker Hub username / this GitHub repository's name.
-  # Nothing to change here.
-  IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/${{ github.event.repository.name }}
+# What the workflow is allowed to do
+permissions:
+  contents: read     # read the files in your repository
+  pages: write       # publish to GitHub Pages
+  id-token: write    # prove to GitHub Pages that this workflow is the one publishing
 
 jobs:
-  # Job 1: build the image on two computers at the same time,
-  # one Intel/AMD and one ARM, and push one tag from each
+  # Job 1: make the report
   build:
-    # only in the template repository, not in students' copies
-    if: github.repository == 'UBC-MDS/DSCI_522_dsci-individual-assignment-quarto-r'
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-latest     # Intel/AMD
-            arch: amd64
-          - runner: ubuntu-24.04-arm  # ARM
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
+    # a fresh Linux computer at GitHub
+    runs-on: ubuntu-latest
+    # run the steps below inside this image, so GitHub has the packages you have
+    # (the same image as in docker-compose.yml)
+    container: skysheng7/dsci_522_dsci-individual-assignment-quarto-r:sha-512d931
     steps:
-      # 1. Docker image names must be lowercase, so save a lowercase copy as IMAGE
-      - name: Make the image name lowercase
-        run: echo "IMAGE=$(echo "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+      # copy your repository onto that computer
+      - uses: actions/checkout@v7
 
-      # 2. Copy your repository onto the computer
-      - name: Check out the repository
-        uses: actions/checkout@v7
+      # the same command you ran in RStudio
+      - name: Make the figures and table
+        run: |
+          Rscript scripts/generate_figures.R \
+            --input_dir="data/00030067-eng.csv" --out_dir="results"
 
-      # 3. Log in to Docker Hub with your two repository secrets
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
+      # embed-resources:true packs figures and styling into the one HTML file.
+      # It is copied to _site/index.html, because GitHub Pages opens index.html first.
+      - name: Render the report into one HTML file
+        run: |
+          quarto render reports/qmd_example.qmd --to html -M embed-resources:true
+          mkdir -p _site
+          cp reports/qmd_example.html _site/index.html
+
+      # save the _site folder, so job 2 (on another computer) can use it
+      - uses: actions/upload-pages-artifact@v5
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
+          path: _site
 
-      # 4. Build the image for this computer, tagged for example sha-1a2b3c4-arm64
-      #    (sha- plus the first 7 characters of the commit ID, plus the chip)
-      - name: Build the image
-        run: docker build --tag "$IMAGE:sha-${GITHUB_SHA::7}-${{ matrix.arch }}" .
-
-      # 5. Upload it to Docker Hub
-      - name: Push the image
-        run: docker push "$IMAGE:sha-${GITHUB_SHA::7}-${{ matrix.arch }}"
-
-  # Job 2: after both builds finish, put the two images under one tag,
-  # so each computer downloads the one for its chip
-  combine:
+  # Job 2: put the report online
+  deploy:
+    # wait for job 1, and only run if it worked
     needs: build
     runs-on: ubuntu-latest
+    # show the link to your report on the run's page
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      # Docker image names must be lowercase, so save a lowercase copy as IMAGE
-      - name: Make the image name lowercase
-        run: echo "IMAGE=$(echo "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-
-      # Make the tags latest and sha-1a2b3c4, each holding both images
-      - name: Combine the two images under one tag
-        run: |
-          docker buildx imagetools create \
-            --tag "$IMAGE:latest" \
-            --tag "$IMAGE:sha-${GITHUB_SHA::7}" \
-            "$IMAGE:sha-${GITHUB_SHA::7}-amd64" \
-            "$IMAGE:sha-${GITHUB_SHA::7}-arm64"
-
-  # Job 3: write the new tag into docker-compose.yml and commit it
-  # to the branch you pushed, so your team only has to git pull
-  update-compose:
-    needs: combine
-    runs-on: ubuntu-latest
-    # lets this job push a commit to your repository
-    permissions:
-      contents: write
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@v7
-
-      # Replace the image: line, e.g. image: yourname/your-repo:sha-1a2b3c4
-      # (skipped if you have no docker-compose.yml yet)
-      - name: Put the new tag in docker-compose.yml
-        if: hashFiles('docker-compose.yml') != ''
-        run: |
-          IMAGE=$(echo "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')
-          sed -i "s|^\( *image:\).*|\1 $IMAGE:sha-${GITHUB_SHA::7}|" docker-compose.yml
-
-      # Commit and push the change (does nothing if the file didn't change)
-      - name: Commit and push docker-compose.yml
-        if: hashFiles('docker-compose.yml') != ''
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docker-compose.yml
-          git diff --cached --quiet && exit 0
-          git commit -m "Use image tag sha-${GITHUB_SHA::7} in docker-compose.yml"
-          git pull --rebase
-          git push
+      # publish the folder saved by job 1; the id lets the url line above find the link
+      - id: deployment
+        uses: actions/deploy-pages@v5
